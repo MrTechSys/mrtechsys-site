@@ -39,6 +39,9 @@ const Footer = () => {
             <a href="/about/mrtechsys" className="hover:text-amber-400 active:text-[#D4AF37] transition-colors">
               Origin
             </a>
+            <a href="/tools/email-check" className="hover:text-amber-400 active:text-[#D4AF37] transition-colors">
+              Free Email Check
+            </a>
           </div>
         </div>
 
