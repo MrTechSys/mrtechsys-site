@@ -121,6 +121,7 @@ const SELECTOR = /^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$/i;
 export async function checkDkim(domain: string, deps: Deps, provider: Provider | null, extraSelectors: string[] = []): Promise<CheckResult> {
   const found: string[] = [];
   const revoked: string[] = [];
+  let failedProbes = 0;
   const selectors = [...new Set([...DKIM_SELECTORS, ...extraSelectors.filter((s) => SELECTOR.test(s)).slice(0, 5)])];
   await Promise.all(
     selectors.map(async (sel) => {
@@ -129,12 +130,15 @@ export async function checkDkim(domain: string, deps: Deps, provider: Provider |
         if (!/(^|;)\s*p=/i.test(txt) && !/v=DKIM1/i.test(txt)) return;
         if (/(^|;)\s*p=\s*(;|$)/i.test(txt)) revoked.push(sel);
         else found.push(sel);
-      } catch { /* one failed probe does not fail the check */ }
+      } catch { failedProbes++; /* a key found elsewhere still passes */ }
     }),
   );
   found.sort(); revoked.sort();
   const base = { id: "dkim", title: "Signature keys (DKIM)", details: { found, revoked, probed: selectors } };
   if (found.length) return { ...base, status: "pass", severity: "none", summary: `DKIM keys found for: ${found.join(", ")}.`, fix: "" };
+  // Without a key, a lookup that failed might have been the one that holds it: that's "couldn't check", never "missing"
+  // (a DNS outage must not tell a business its DKIM is gone).
+  if (failedProbes > 0) throw new Error(`${failedProbes} of ${selectors.length} DKIM lookups failed`);
   return {
     ...base, status: "warn", severity: "high",
     summary: "No DKIM key was found under the common names. If your provider uses an unusual name it may still exist; otherwise your mail is unsigned and Gmail and Yahoo now require a signature.",

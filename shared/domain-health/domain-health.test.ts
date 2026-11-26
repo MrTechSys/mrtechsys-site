@@ -139,6 +139,13 @@ test("SPF failure modes", async () => {
   assert.match(over.summary, /more than 10/);
 });
 
+test("DKIM: a failed lookup with no key found is 'couldn't check', not 'missing'", async () => {
+  await assert.rejects(checkDkim("k.com", fakeDeps({ failTxt: ["google._domainkey.k.com"] }), null), /1 of \d+ DKIM lookups failed/);
+  const r = await checkDomain("acme.com", fakeDeps({ ...HEALTHY, failTxt: ["google._domainkey.acme.com"] }));
+  assert.equal(r.checks.find((c) => c.id === "dkim")!.status, "error");
+  assert.equal(r.checks.find((c) => c.id === "sender-rules")!.status, "error");
+});
+
 test("DKIM: finds keys, treats an empty p= as revoked, survives a failed probe", async () => {
   const found = await checkDkim("k.com", fakeDeps({ txt: { "selector1._domainkey.k.com": ["v=DKIM1; p=MIGf"], "s1._domainkey.k.com": ["v=DKIM1; p="] }, failTxt: ["google._domainkey.k.com"] }), null);
   assert.equal(found.status, "pass");
