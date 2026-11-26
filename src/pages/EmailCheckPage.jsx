@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { AlertTriangle, CheckCircle2, ChevronDown, Copy, HelpCircle, Info, Link2, Loader2, MailCheck, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ChevronDown, Copy, Download, HelpCircle, Info, Link2, Loader2, Mail, MailCheck, XCircle } from 'lucide-react';
 import TurnstileWidget from '../components/TurnstileWidget';
 import ConsultationModal from '../components/ConsultationModal';
+import { fixCountLine, reportSections } from '../../shared/reportSections.ts';
 
-// Free email & domain check. API: functions/api/email-check.ts. Checks: shared/domain-health/.
+// Free email & domain check. API: functions/api/email-check.ts (scan, share link) and email-check-send.ts (email it).
+// Checks: shared/domain-health/. PDF: src/lib/emailCheckPdf.js, loaded only when someone downloads one.
 
 const STATUS = {
   fail: { icon: XCircle, color: 'text-red-400', ring: 'border-red-500/30', label: 'Needs fixing' },
@@ -13,7 +15,6 @@ const STATUS = {
   pass: { icon: CheckCircle2, color: 'text-emerald-400', ring: 'border-white/10', label: 'Good' },
   info: { icon: Info, color: 'text-slate-400', ring: 'border-white/10', label: 'Good to know' },
 };
-const SEVERITY_ORDER = { critical: 0, high: 1, medium: 2, low: 3, none: 4 };
 const GRADE_COLOR = { A: 'text-emerald-400', B: 'text-lime-300', C: 'text-amber-400', D: 'text-orange-400', F: 'text-red-400' };
 
 function CopyButton({ text, label = 'Copy' }) {
@@ -55,21 +56,87 @@ function CheckRow({ check }) {
   );
 }
 
+function PdfButton({ report, shareUrl }) {
+  const [state, setState] = useState('idle'); // idle | working | failed
+  async function download() {
+    setState('working');
+    try {
+      const [{ jsPDF }, { buildReportPdf, pdfFileName }] = await Promise.all([import('jspdf'), import('../lib/emailCheckPdf.js')]);
+      buildReportPdf(jsPDF, report, { shareUrl }).save(pdfFileName(report));
+      setState('idle');
+    } catch (err) {
+      console.error('[email-check] PDF failed:', err);
+      setState('failed');
+    }
+  }
+  return (
+    <button type="button" onClick={download} disabled={state === 'working'}
+      className="inline-flex items-center gap-1 text-xs font-mono text-[#D4AF37] hover:text-amber-300 transition-colors disabled:opacity-50">
+      {state === 'working' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+      {state === 'failed' ? 'PDF failed, try again' : 'Download PDF'}
+    </button>
+  );
+}
+
+function EmailReportForm({ shareId }) {
+  const [email, setEmail] = useState('');
+  const [followUp, setFollowUp] = useState(false);
+  const [token, setToken] = useState(null);
+  const [state, setState] = useState({ status: 'idle', message: '' }); // idle | sending | sent | error
+  const turnstileRef = useRef(null);
+
+  async function send(e) {
+    e.preventDefault();
+    if (!email.trim() || !token || state.status === 'sending') return;
+    setState({ status: 'sending', message: '' });
+    try {
+      const res = await fetch('/api/email-check-send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: shareId, email: email.trim(), followUp, turnstileToken: token }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.message || "We couldn't send the email. You can download the PDF instead.");
+      setState({
+        status: 'sent',
+        message: data.followUp ? `Sent to ${email.trim()}. We'll be in touch about fixing it.` : `Sent to ${email.trim()}. Check your inbox (and spam folder, just in case).`,
+      });
+    } catch (err) {
+      setState({ status: 'error', message: err.message });
+    } finally {
+      turnstileRef.current?.reset(); // tokens are single-use
+    }
+  }
+
+  if (state.status === 'sent') {
+    return <p className="mt-4 rounded-xl border border-emerald-500/30 bg-[#0B0F17] p-4 text-sm text-emerald-300" role="status">{state.message}</p>;
+  }
+  return (
+    <form onSubmit={send} className="mt-4 rounded-xl border border-white/10 bg-[#0B0F17] p-5 space-y-3">
+      <label className="block">
+        <span className="text-sm text-slate-300">Send a summary and the report link to</span>
+        <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@yourbusiness.com" autoComplete="email" maxLength={254}
+          className="mt-1 w-full rounded-lg bg-[#07090E] border border-white/10 px-4 py-2.5 text-white placeholder-slate-600 focus:outline-none focus:border-[#D4AF37]/60" />
+      </label>
+      <label className="flex items-start gap-2 text-sm text-slate-400">
+        <input type="checkbox" checked={followUp} onChange={(e) => setFollowUp(e.target.checked)} className="mt-1 accent-[#D4AF37]" />
+        <span>Have MrTechSys follow up about fixing this (optional)</span>
+      </label>
+      <TurnstileWidget ref={turnstileRef} onToken={setToken} className="flex justify-center" />
+      <button type="submit" disabled={state.status === 'sending' || !email.trim() || !token}
+        className="w-full inline-flex justify-center items-center gap-2 border border-[#D4AF37]/50 text-[#D4AF37] font-bold font-mono text-xs uppercase tracking-wider px-6 py-2.5 rounded-lg disabled:opacity-40 disabled:cursor-not-allowed">
+        {state.status === 'sending' ? <><Loader2 className="w-4 h-4 animate-spin" /> Sending…</> : 'Email it to me'}
+      </button>
+      {state.status === 'error' && <p className="text-sm text-red-300 text-center" role="alert">{state.message}</p>}
+      <p className="text-xs text-slate-600 text-center">One email, no mailing list. <a href="/privacy.html" className="underline hover:text-slate-400">Privacy policy</a></p>
+    </form>
+  );
+}
+
 function ReportView({ report, shareId, onConsult }) {
-  const needsWork = report.checks.filter((c) => c.status === 'fail' || c.status === 'warn')
-    .sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]);
-  const couldnt = report.checks.filter((c) => c.status === 'error');
-  const good = report.checks.filter((c) => c.status === 'pass');
-  const extra = report.checks.filter((c) => c.status === 'info');
   const shareUrl = shareId ? `${window.location.origin}/tools/email-check/${shareId}` : '';
   const scanned = new Date(report.scannedAt);
-
-  const section = (title, list) => list.length > 0 && (
-    <section className="mt-8">
-      <h2 className="text-xs font-mono uppercase tracking-widest text-slate-500 mb-3">{title}</h2>
-      <ul className="space-y-3">{list.map((c) => <CheckRow key={c.id} check={c} />)}</ul>
-    </section>
-  );
+  const [emailOpen, setEmailOpen] = useState(false);
 
   return (
     <div className="mt-10">
@@ -78,17 +145,28 @@ function ReportView({ report, shareId, onConsult }) {
         <div className="flex-1 min-w-[12rem]">
           <div className="text-white text-lg font-semibold break-all">{report.domain}</div>
           <div className="text-slate-400 text-sm">Score {report.score} / 100 · checked {scanned.toLocaleString()}</div>
-          <div className="text-slate-400 text-sm mt-1">
-            {needsWork.length === 0 ? 'Nothing urgent to fix.' : `${needsWork.length} thing${needsWork.length === 1 ? '' : 's'} to fix, most important first.`}
-          </div>
+          <div className="text-slate-400 text-sm mt-1">{fixCountLine(report)}</div>
         </div>
-        {shareUrl && <CopyButton text={shareUrl} label="Copy report link" />}
+        <div className="flex flex-col items-start gap-2">
+          {shareUrl && <CopyButton text={shareUrl} label="Copy report link" />}
+          <PdfButton report={report} shareUrl={shareUrl} />
+          {shareId && (
+            <button type="button" onClick={() => setEmailOpen((v) => !v)} aria-expanded={emailOpen}
+              className="inline-flex items-center gap-1 text-xs font-mono text-[#D4AF37] hover:text-amber-300 transition-colors">
+              <Mail className="w-3.5 h-3.5" /> Email me this report
+            </button>
+          )}
+        </div>
       </div>
 
-      {section('Fix these first', needsWork)}
-      {section("Couldn't check right now", couldnt)}
-      {section('Looking good', good)}
-      {section('Optional extras', extra)}
+      {emailOpen && shareId && <EmailReportForm key={shareId} shareId={shareId} />}
+
+      {reportSections(report).map((s) => (
+        <section key={s.key} className="mt-8">
+          <h2 className="text-xs font-mono uppercase tracking-widest text-slate-500 mb-3">{s.title}</h2>
+          <ul className="space-y-3">{s.checks.map((c) => <CheckRow key={c.id} check={c} />)}</ul>
+        </section>
+      ))}
 
       <section className="mt-8 rounded-xl border border-white/10 bg-[#0B0F17] p-5">
         <h2 className="text-sm font-semibold text-white">What this check can't see</h2>

@@ -8,11 +8,19 @@
  * so the order is: validate → Turnstile → reuse a report of the same domain from the last 10 minutes (free, no limits
  * charged) → rate limits (per IP, and site-wide per hour to stay inside Cert Spotter's free 100 lookups an hour) →
  * scan → save. Rate limits fail closed, like the email forms. Nothing about the visitor is stored.
+ *
+ * POST /api/email-check-send emails a saved report to the visitor (handleSend). It sends email, so it uses the same
+ * Turnstile check and the same per-IP, per-recipient and site-wide email limits as the site's other email forms
+ * (shared/rateLimit.ts). The report is read from the database by id; the request can't supply report content.
  */
 
 import { checkDomain, normalizeDomain } from './domain-health/index.ts';
 import type { Deps, Report } from './domain-health/index.ts';
-import { clientIp, consumeLimits, limitResponse } from './rateLimit.ts';
+import { followUpEmail, reportEmail } from './emailCheckEmail.ts';
+import type { Email } from './emailCheckEmail.ts';
+import { isSingleEmail } from './emailSafety.ts';
+import { clientIp, consumeLimits, emailLimits, limitResponse } from './rateLimit.ts';
+import { reportUrl } from './reportSections.ts';
 import type { Limit, LimitResult } from './rateLimit.ts';
 import type { TurnstileResult } from './turnstile.ts';
 
@@ -128,6 +136,98 @@ export async function handleRead(request: Request, deps: Pick<ApiDeps, 'db' | 'n
     console.error('[email-check] report read failed:', err);
     return refuse(503, 'UNAVAILABLE', 'Reports are temporarily unavailable.');
   }
+}
+
+// ── "Email me this report" ──
+
+export interface SendDeps {
+  db?: Db;
+  verifyTurnstile: ApiDeps['verifyTurnstile'];
+  consume?: ApiDeps['consume'];
+  /** Sends one email; resolves false (or throws) when the provider refuses. Undefined when email isn't configured. */
+  sendEmail?: (msg: Email & { to: string; replyTo?: string }) => Promise<boolean>;
+  ownerEmail?: string;
+  now: () => number;
+}
+
+export async function handleSend(request: Request, deps: SendDeps): Promise<Response> {
+  let body: { id?: unknown; email?: unknown; followUp?: unknown; turnstileToken?: unknown };
+  try {
+    const len = Number(request.headers.get('content-length') || 0);
+    const text = await request.text();
+    if (len > 4096 || text.length > 4096) return refuse(413, 'TOO_LARGE', 'Request too large.');
+    body = JSON.parse(text);
+    if (!body || typeof body !== 'object') throw new Error('not an object');
+  } catch {
+    return refuse(400, 'BAD_REQUEST', 'Send JSON with a report id and an email address.');
+  }
+
+  const id = typeof body.id === 'string' ? body.id : '';
+  if (!REPORT_ID.test(id)) return refuse(400, 'BAD_REQUEST', 'That report link is not valid.');
+  const email = typeof body.email === 'string' ? body.email.trim() : '';
+  if (!isSingleEmail(email)) return refuse(400, 'INVALID_EMAIL', 'Enter one email address, like you@yourbusiness.com.');
+  if (body.followUp !== undefined && typeof body.followUp !== 'boolean') return refuse(400, 'BAD_REQUEST', 'followUp must be true or false.');
+  const followUp = body.followUp === true;
+
+  const send = deps.sendEmail;
+  if (!send) return refuse(503, 'UNAVAILABLE', 'Emailing reports is temporarily unavailable. You can download the PDF instead.');
+
+  const turnstile = await deps.verifyTurnstile(body.turnstileToken);
+  if (!turnstile.ok) return turnstile.response;
+
+  const db = deps.db;
+  if (!db) return refuse(503, 'UNAVAILABLE', 'Emailing reports is temporarily unavailable. You can download the PDF instead.');
+  const now = deps.now();
+
+  let saved: { report: Report; expiresAt: number };
+  try {
+    const row = await db.prepare('SELECT report, expires_at FROM email_checks WHERE id = ? AND expires_at > ?').bind(id, now).first<{ report: string; expires_at: number }>();
+    if (!row) return refuse(404, 'NOT_FOUND', 'This report has expired or does not exist. Run a new check.');
+    saved = { report: JSON.parse(row.report), expiresAt: Number(row.expires_at) };
+  } catch (err) {
+    console.error('[email-check] report read for email failed:', err);
+    return refuse(503, 'UNAVAILABLE', 'Emailing reports is temporarily unavailable. You can download the PDF instead.');
+  }
+
+  // The site-wide email budget: the same counters as the booking, blueprint and assessment forms.
+  const consume = deps.consume ?? ((d: Db, l: Limit[], t: number) => consumeLimits(d as unknown as D1Database, l, t));
+  const limited = await consume(db, await emailLimits(request, email), now);
+  if (!limited.ok) return limitResponse(limited);
+
+  const link = reportUrl(id);
+  try {
+    if (!(await send({ to: email, ...reportEmail(saved.report, link, saved.expiresAt) }))) throw new Error('provider refused');
+  } catch (err) {
+    console.error('[email-check] sending the report failed:', err);
+    return refuse(502, 'SEND_FAILED', "We couldn't send the email right now. You can download the PDF instead.");
+  }
+
+  // Best effort: the visitor already has their report. They're only told we'll follow up when the owner was notified.
+  let followedUp = false;
+  if (followUp && deps.ownerEmail) {
+    try {
+      followedUp = await send({ to: deps.ownerEmail, replyTo: email, ...followUpEmail(saved.report, link, email) });
+    } catch (err) {
+      console.error('[email-check] follow-up notice failed:', err);
+    }
+  }
+  return json({ sent: true, followUp: followedUp });
+}
+
+/** Sends through Resend. Errors are logged, never shown to the visitor. */
+export function resendSender(apiKey: string | undefined, from: string | undefined, fetchFn: typeof fetch): SendDeps['sendEmail'] {
+  if (!apiKey) return undefined;
+  const sender = `MrTechSys <${from || 'notifications@mrtechsys.com'}>`;
+  return async ({ to, subject, html, text, replyTo }) => {
+    const res = await fetchFn('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({ from: sender, to: [to], subject, html, text, ...(replyTo ? { reply_to: replyTo } : {}) }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) console.error('[email-check] Resend refused:', res.status, (await res.text().catch(() => '')).slice(0, 300));
+    return res.ok;
+  };
 }
 
 // ── Scanner wiring for the Worker runtime ──

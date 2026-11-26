@@ -12,7 +12,7 @@
     "pages:deploy": "wrangler pages deploy dist",
     "session": "node scripts/session-manager.mjs",
     "test:domain-health": "node --test shared/domain-health/*.test.ts",
-    "test:email-check": "node --test shared/emailCheckApi.test.ts"
+    "test:email-check": "node --test shared/emailCheckApi.test.ts shared/emailCheckSend.test.ts src/lib/emailCheckPdf.test.js"
   },
   "dependencies": {
     "@hello-pangea/dnd": "^18.0.1",
