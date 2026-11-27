@@ -18,6 +18,7 @@ const FoundryPage = lazy(() => import('./pages/FoundryPage'));
 const KeynoteDemo = lazy(() => import('./pages/KeynoteDemo'));
 const RiskAnalyzerModule = lazy(() => import('./modules/auto-risk-analyzer/App.tsx'));
 const EmailCheckPage = lazy(() => import('./pages/EmailCheckPage'));
+const SiteCheckPage = lazy(() => import('./pages/SiteCheckPage'));
 
 const RouteLoadingFallback = () => (
   <div className="min-h-[70vh] flex items-center justify-center">
@@ -63,6 +64,8 @@ function App() {
             <Route path="/risk/*" element={<RiskAnalyzerModule />} />
             <Route path="/tools/email-check" element={<EmailCheckPage />} />
             <Route path="/tools/email-check/:id" element={<EmailCheckPage />} />
+            <Route path="/tools/site-check" element={<SiteCheckPage />} />
+            <Route path="/tools/site-check/:id" element={<SiteCheckPage />} />
           </Routes>
         </Suspense>
       </div>

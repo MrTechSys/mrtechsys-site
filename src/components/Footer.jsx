@@ -42,6 +42,9 @@ const Footer = () => {
             <a href="/tools/email-check" className="hover:text-amber-400 active:text-[#D4AF37] transition-colors">
               Free Email Check
             </a>
+            <a href="/tools/site-check" className="hover:text-amber-400 active:text-[#D4AF37] transition-colors">
+              Free Website Check
+            </a>
           </div>
         </div>
 
